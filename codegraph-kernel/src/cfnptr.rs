@@ -28,8 +28,10 @@
 //!     and `struct` keyword ambiguity, DISPATCH's greedy segment loop,
 //!     optional groups) and elided only where analysis shows no input can
 //!     distinguish greedy from backtracked (documented per scanner).
-//!   • `lastIndex` advancement (resume after each match, +1 on failure) is
-//!     reproduced so overlapping-match selection is identical.
+//!   • `lastIndex` advancement (resume after each match) is reproduced so
+//!     overlapping-match selection is identical. After a failure a scan skips
+//!     the starts that would fail the same way, on both sides, so that no text
+//!     costs its length squared (c-fnptr-scan-cost.test.ts).
 //!
 //! The stripper blanks per UTF-16 code unit (see `strip_c`), so its output
 //! equals the JS stripper's output EXACTLY as a string — every scanner here
@@ -48,6 +50,7 @@ pub struct StructExtent {
 /// A structurally-parsed struct field — mirror of the TS `RawFieldDecl`
 /// (`name: null` is represented as an empty string; the TS side treats them
 /// identically everywhere).
+#[derive(Clone)]
 pub struct RawField {
     pub name: String,
     pub index: u32,
@@ -83,7 +86,14 @@ pub struct FileFacts {
     /// Raw `#include "…"` captures, in source order, NOT deduplicated —
     /// extension filtering and path resolution happen TS-side.
     pub includes: Vec<String>,
+    /// The file's struct bodies ran past `STRUCT_BODY_BUDGET`; the TS side logs it.
+    pub struct_bodies_cut: bool,
 }
+
+/// Mirror of the TS `STRUCT_BODY_BUDGET` (why there is one is written there):
+/// the UTF-16 units of struct-body text one file's scan may read. Keep in
+/// exact sync.
+const STRUCT_BODY_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Mirror of the TS `C_TYPE_KEYWORDS` set — keep in exact sync.
 const C_TYPE_KEYWORDS: [&[u8]; 17] = [
@@ -92,7 +102,7 @@ const C_TYPE_KEYWORDS: [&[u8]; 17] = [
 ];
 
 fn is_type_keyword(w: &[u8]) -> bool {
-    C_TYPE_KEYWORDS.iter().any(|k| *k == w)
+    C_TYPE_KEYWORDS.contains(&w)
 }
 
 const MODIFIERS: [&[u8]; 5] = [b"static", b"const", b"extern", b"register", b"volatile"];
@@ -165,16 +175,14 @@ fn find_bytes(s: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     while i + needle.len() <= s.len() {
         // memchr on the first byte keeps this fast on 20KB+ files.
-        match s[i..s.len() - needle.len() + 1].iter().position(|&b| b == needle[0]) {
-            None => return None,
-            Some(off) => {
-                i += off;
-                if &s[i..i + needle.len()] == needle {
-                    return Some(i);
-                }
-                i += 1;
-            }
+        let off = s[i..s.len() - needle.len() + 1]
+            .iter()
+            .position(|&b| b == needle[0])?;
+        i += off;
+        if &s[i..i + needle.len()] == needle {
+            return Some(i);
         }
+        i += 1;
     }
     None
 }
@@ -277,10 +285,8 @@ fn emit_blank(out: &mut Vec<u8>, region: &[u8]) {
             i += 1;
             continue;
         }
-        let len = if b < 0x80 {
-            1
-        } else if b < 0xC0 {
-            1 // continuation byte at region start — invalid UTF-8; count singly
+        let len = if b < 0xC0 {
+            1 // ASCII, or a continuation byte at region start — invalid UTF-8; count singly
         } else if b < 0xE0 {
             2
         } else if b < 0xF0 {
@@ -349,14 +355,16 @@ fn close_call_tail(s: &[u8], i: usize) -> Option<usize> {
 
 // ---------- scanners ----------
 
-/// FNPTR_TYPEDEF_RE: /\btypedef\b[^;{}]*?\(\s*(?:\w+\s+)*\*\s*(\w+)\s*\)\s*\(/g
+/// `typedefNames`, the `ptr` form: /\btypedef\b[^;{}]*?\(\s*(?:\w+\s+)*\*\s*(\w+)\s*\)\s*\(/g
 fn scan_fnptr_typedefs(s: &[u8], out: &mut Vec<String>) {
     let mut last = 0;
     while let Some(t) = find_word(s, b"typedef", last) {
         let mut j = t + 7;
         let mut matched = None;
         // Lazy [^;{}]*?: try the paren tail at each `(` in order; the class
-        // may also expand ACROSS a failed `(` (it admits parens).
+        // may also expand ACROSS a failed `(` (it admits parens). A failure
+        // has tried every `(` of the statement, so a later `typedef` in it
+        // fails too: resume at the statement's end.
         while j < s.len() {
             let ch = s[j];
             if ch == b';' || ch == b'{' || ch == b'}' {
@@ -375,12 +383,12 @@ fn scan_fnptr_typedefs(s: &[u8], out: &mut Vec<String>) {
                 push_str(out, &s[ns..ne]);
                 last = end;
             }
-            None => last = t + 1,
+            None => last = j,
         }
     }
 }
 
-/// FNTYPE_TYPEDEF_STMT_RE (/\btypedef\b([^;{}]*);/g) + the TS-side guts
+/// `typedefNames`, the `type` form: /\btypedef\b([^;{}]*);/g + the guts
 /// checks: skip when guts contains `(*` or `( *`; else the FIRST
 /// /\b(\w+)\s*\(/ capture, filtered through C_TYPE_KEYWORDS.
 fn scan_fntype_typedefs(s: &[u8], out: &mut Vec<String>) {
@@ -391,7 +399,7 @@ fn scan_fntype_typedefs(s: &[u8], out: &mut Vec<String>) {
             j += 1;
         }
         if j >= s.len() || s[j] != b';' {
-            last = t + 1;
+            last = j; // no later `typedef` of this statement reaches a `;` either
             continue;
         }
         let guts = &s[t + 7..j];
@@ -429,12 +437,22 @@ struct InlineScan {
     tags: Vec<String>,
 }
 
-fn scan_inline_structs(s: &[u8]) -> InlineScan {
+fn scan_inline_structs(s: &[u8], bodies: &mut StructBodies) -> InlineScan {
     let mut out = InlineScan { ptr: false, types: Vec::new(), tags: Vec::new() };
     let mut last = 0;
+    // Where each keyword next stands, looked for again only once the scan has
+    // passed it. Looked for from `last` on every turn, the one a file does not
+    // use was searched for to the end of the file for each of the other: a
+    // header of twenty thousand structs and no union read itself that many times.
+    let mut next_struct = find_word(s, b"struct", 0);
+    let mut next_union = find_word(s, b"union", 0);
     loop {
-        let next_struct = find_word(s, b"struct", last);
-        let next_union = find_word(s, b"union", last);
+        if next_struct.is_some_and(|at| at < last) {
+            next_struct = find_word(s, b"struct", last);
+        }
+        if next_union.is_some_and(|at| at < last) {
+            next_union = find_word(s, b"union", last);
+        }
         let Some((t, keyword_len)) = (match (next_struct, next_union) {
             (Some(st), Some(un)) if st < un => Some((st, 6)),
             (Some(_), Some(un)) => Some((un, 5)),
@@ -457,14 +475,15 @@ fn scan_inline_structs(s: &[u8]) -> InlineScan {
             continue;
         }
         last = open + 1; // lastIndex = end of match (after `{`)
-        let Some(close) = match_brace(s, open) else { continue };
+        let Some(close) = bodies.close_of(open) else { continue };
         // vm: /^\s*(\w+)…/ on the text after `}` — only vm[1] matters here.
         let v = skip_jsws(s, close + 1);
         if !is_word_at(s, v) {
             continue;
         }
         push_str(&mut out.tags, &s[ws..te]);
-        for f in parse_struct_fields_raw(&s[open + 1..close]) {
+        let Some(body) = bodies.read(open, close) else { continue };
+        for f in parse_struct_fields_raw(body) {
             if f.name.is_empty() {
                 continue;
             }
@@ -478,24 +497,62 @@ fn scan_inline_structs(s: &[u8]) -> InlineScan {
     out
 }
 
-/// matchBrace: index of the `}` matching the `{` at `open`, or None.
-fn match_brace(s: &[u8], open: usize) -> Option<usize> {
-    let mut depth = 0i64;
-    let mut i = open;
-    while i < s.len() {
-        match s[i] {
-            b'{' => depth += 1,
-            b'}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
+/// The struct bodies of one file's text — mirror of the TS `StructBodies`.
+struct StructBodies<'a> {
+    s: &'a [u8],
+    /// The `}` of each `{`, by position; 0 = unbalanced. Empty until asked for.
+    closes: Vec<usize>,
+    spent: usize,
+    cut: bool,
+}
+
+impl<'a> StructBodies<'a> {
+    fn new(s: &'a [u8]) -> Self {
+        StructBodies { s, closes: Vec::new(), spent: 0, cut: false }
+    }
+
+    /// matchBrace over the whole text: index of the `}` matching the `{` at
+    /// `open`, or None. All braces are paired in one pass, so a run of
+    /// unbalanced or nested ones is not read again for each.
+    fn close_of(&mut self, open: usize) -> Option<usize> {
+        if self.closes.is_empty() {
+            self.closes = vec![0; self.s.len()];
+            let mut opens = Vec::new();
+            for (i, &b) in self.s.iter().enumerate() {
+                if b == b'{' {
+                    opens.push(i);
+                } else if b == b'}' {
+                    if let Some(o) = opens.pop() {
+                        self.closes[o] = i;
+                    }
                 }
             }
-            _ => {}
         }
-        i += 1;
+        Some(self.closes[open]).filter(|&close| close > 0)
     }
-    None
+
+    /// The text between the braces, or None once the file is over the budget.
+    fn read(&mut self, open: usize, close: usize) -> Option<&'a [u8]> {
+        if self.cut {
+            return None;
+        }
+        let body = &self.s[open + 1..close];
+        self.spent += utf16_len(body);
+        self.cut = self.spent > STRUCT_BODY_BUDGET;
+        (!self.cut).then_some(body)
+    }
+
+    /// Whether a body read before, of `fields` fields, may be used once more.
+    fn again(&mut self, fields: usize) -> bool {
+        self.spent += 4 * fields;
+        self.cut = self.cut || self.spent > STRUCT_BODY_BUDGET;
+        !self.cut
+    }
+}
+
+/// The length of `s` as a JS string: a 4-byte character is a surrogate pair.
+fn utf16_len(s: &[u8]) -> usize {
+    s.iter().map(|&b| usize::from(b & 0xC0 != 0x80) + usize::from(b >= 0xF0)).sum()
 }
 
 /// The `(?:(?:static|const|extern|register|volatile)\s+)*` modifier loop:
@@ -525,21 +582,40 @@ fn modifier_positions(s: &[u8], start: usize) -> Vec<usize> {
     }
 }
 
-/// `\[[^\]]*\]` at `i` (the INIT/ARRAY declarator form — the class admits
-/// newlines): position after the FIRST `]`, or None.
-fn bracket_span(s: &[u8], i: usize) -> Option<usize> {
-    if s.get(i) != Some(&b'[') {
+/// The `(\[[^\]]*\])?\s*=\s*\{` tail of the INIT/ARRAY skeletons — mirror of the
+/// TS `initOpener`. The class admits newlines and other declarations, so every
+/// `[` before one `]` (or before none) shares its answer, kept for the next.
+#[derive(Default)]
+struct InitTail {
+    /// The `[` last looked up, and the first `]` after it (the text's length when none).
+    from: usize,
+    close: usize,
+    end: Option<usize>,
+}
+
+impl InitTail {
+    /// Position after the `{` when the tail matches at `at`.
+    fn end_at(&mut self, s: &[u8], at: usize) -> Option<usize> {
+        if s.get(at) != Some(&b'[') {
+            return eq_brace(s, at);
+        }
+        if at < self.from || at >= self.close {
+            self.from = at;
+            self.close = s[at..].iter().position(|&b| b == b']').map_or(s.len(), |n| at + n);
+            self.end = if self.close < s.len() { eq_brace(s, self.close + 1) } else { None };
+        }
+        self.end
+    }
+}
+
+/// `\s*=\s*\{` at `i` → position after the `{`.
+fn eq_brace(s: &[u8], i: usize) -> Option<usize> {
+    let eq = skip_jsws(s, i);
+    if s.get(eq) != Some(&b'=') {
         return None;
     }
-    let mut j = i + 1;
-    while j < s.len() && s[j] != b']' {
-        j += 1;
-    }
-    if j < s.len() {
-        Some(j + 1)
-    } else {
-        None
-    }
+    let open = skip_jsws(s, eq + 1);
+    (s.get(open) == Some(&b'{')).then_some(open + 1)
 }
 
 /// Anchor-skeleton driver shared by INIT_RE and ARRAY_TABLE_RE: both match
@@ -548,12 +624,13 @@ fn bracket_span(s: &[u8], i: usize) -> Option<usize> {
 /// anchor.
 fn scan_anchored<F>(s: &[u8], mut body: F, out: &mut Vec<String>)
 where
-    F: FnMut(&[u8], usize) -> Option<(String, usize)>,
+    F: FnMut(&[u8], usize, &mut InitTail) -> Option<(String, usize)>,
 {
+    let mut tail = InitTail::default();
     let mut last = 0usize;
     // The `^` branch consumes nothing and only exists at position 0.
     if last == 0 {
-        if let Some((tok, end)) = body(s, 0) {
+        if let Some((tok, end)) = body(s, 0, &mut tail) {
             out.push(tok);
             last = end;
         }
@@ -562,7 +639,7 @@ where
     while p < s.len() {
         let ch = s[p];
         if ch == b';' || ch == b'{' || ch == b'}' {
-            if let Some((tok, end)) = body(s, p + 1) {
+            if let Some((tok, end)) = body(s, p + 1, &mut tail) {
                 out.push(tok);
                 p = end;
                 continue;
@@ -574,9 +651,9 @@ where
 
 /// INIT_RE body after the anchor:
 /// `\s*(?:MOD\s+)*(?:struct\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?\s*=\s*\{`
-/// Backtracks: modifier count (desc), `struct` with/without, bracket
-/// with/without — exactly the observable dimensions of the JS engine.
-fn init_body(s: &[u8], p: usize) -> Option<(String, usize)> {
+/// Backtracks: modifier count (desc), `struct` with/without — exactly the
+/// observable dimensions of the JS engine (a `[` left unread is no `=`).
+fn init_body(s: &[u8], p: usize, tail: &mut InitTail) -> Option<(String, usize)> {
     let i = skip_jsws(s, p);
     let mods = modifier_positions(s, i);
     for &pos in mods.iter().rev() {
@@ -608,24 +685,8 @@ fn init_body(s: &[u8], p: usize) -> Option<(String, usize)> {
             }
             let ne = word_end(s, w);
             let r = skip_jsws(s, ne);
-            for with_bracket in [true, false] {
-                let r2 = if with_bracket {
-                    match bracket_span(s, r) {
-                        Some(e) => e,
-                        None => continue,
-                    }
-                } else {
-                    r
-                };
-                let r3 = skip_jsws(s, r2);
-                if s.get(r3) != Some(&b'=') {
-                    continue;
-                }
-                let r4 = skip_jsws(s, r3 + 1);
-                if s.get(r4) != Some(&b'{') {
-                    continue;
-                }
-                return Some((bytes_to_string(&s[q..te]), r4 + 1));
+            if let Some(end) = tail.end_at(s, r) {
+                return Some((bytes_to_string(&s[q..te]), end));
             }
         }
     }
@@ -635,7 +696,7 @@ fn init_body(s: &[u8], p: usize) -> Option<(String, usize)> {
 /// ARRAY_TABLE_RE body after the anchor:
 /// `\s*(?:MOD\s+)*(\w+)\s+(\*\s*)?(\w+)\s*\[[^\]]*\]\s*=\s*\{`
 /// Token is `*`-prefixed when the star declarator is present.
-fn array_table_body(s: &[u8], p: usize) -> Option<(String, usize)> {
+fn array_table_body(s: &[u8], p: usize, tail: &mut InitTail) -> Option<(String, usize)> {
     let i = skip_jsws(s, p);
     let mods = modifier_positions(s, i);
     for &pos in mods.iter().rev() {
@@ -662,21 +723,16 @@ fn array_table_body(s: &[u8], p: usize) -> Option<(String, usize)> {
             }
             let ne = word_end(s, q);
             let r = skip_jsws(s, ne);
-            let Some(r2) = bracket_span(s, r) else { continue };
-            let r3 = skip_jsws(s, r2);
-            if s.get(r3) != Some(&b'=') {
+            if s.get(r) != Some(&b'[') {
                 continue;
             }
-            let r4 = skip_jsws(s, r3 + 1);
-            if s.get(r4) != Some(&b'{') {
-                continue;
-            }
+            let Some(end) = tail.end_at(s, r) else { continue };
             let mut tok = String::new();
             if with_star {
                 tok.push('*');
             }
             tok.push_str(&bytes_to_string(&s[pos..te]));
-            return Some((tok, r4 + 1));
+            return Some((tok, end));
         }
     }
     None
@@ -780,9 +836,9 @@ fn alias_line(line: &[u8]) -> Option<&[u8]> {
 }
 
 /// FIELD_ASSIGN_RE: /(\w+)\s*(?:->|\.)\s*(\w+)\s*=\s*(\w+)\s*(?:->|\.)\s*(\w+)/g
-/// Pairs collected as `lfield\0rfield`. Every byte position is a candidate
-/// start (JS advances one unit on failure — suffix starts included); matches
-/// resume at their end.
+/// Pairs collected as `lfield\0rfield`. Every word start is a candidate: a
+/// suffix of a word fails wherever the whole word does, so a failure resumes
+/// after the word (the `(?<!\w)` of the TS regex); matches resume at their end.
 fn scan_field_assign(s: &[u8], out: &mut Vec<String>) {
     let mut pos = 0usize;
     while pos < s.len() {
@@ -798,7 +854,7 @@ fn scan_field_assign(s: &[u8], out: &mut Vec<String>) {
                 out.push(pair);
                 pos = end;
             }
-            None => pos += 1,
+            None => pos = word_end(s, pos),
         }
     }
 }
@@ -847,11 +903,25 @@ fn field_assign_at(s: &[u8], p: usize) -> Option<(Range, Range, usize)> {
 /// segment count k descending — the JS engine's observable backtracking. The
 /// per-segment optional subscript needs no cross-product: the with/without
 /// parses diverge at the arrow and at most one can complete a segment.
+///
+/// A start inside a word, or at a later segment of a chain that failed, tries
+/// a subset of what that chain tried, so neither is tried again (the two
+/// lookbehinds of the TS regex). A subscript's own text still is: `a[b.f(1)].c`.
 fn scan_dispatch(s: &[u8], out: &mut Vec<String>) {
+    // Later segment starts of failed chains, nearest last. A chain inside a
+    // subscript ends before the `]`, so its own starts all go on top.
+    let mut tried: Vec<usize> = Vec::new();
     let mut pos = 0usize;
     while pos < s.len() {
         if !is_word(s[pos]) {
             pos += 1;
+            continue;
+        }
+        while tried.last().is_some_and(|&t| t < pos) {
+            tried.pop();
+        }
+        if tried.last() == Some(&pos) {
+            pos = word_end(s, pos);
             continue;
         }
         // Greedy segment loop.
@@ -886,7 +956,10 @@ fn scan_dispatch(s: &[u8], out: &mut Vec<String>) {
                 push_str(out, &s[fs_..fe]);
                 pos = end;
             }
-            None => pos += 1,
+            None => {
+                tried.extend(seg_ends.iter().rev());
+                pos = word_end(s, pos);
+            }
         }
     }
 }
@@ -1030,8 +1103,8 @@ fn jsws_trim(s: &[u8], mut a: usize, mut b: usize) -> (usize, usize) {
 }
 
 /// /(\w+)\s+\**\s*(\w+)\s*$/ — leftmost match whose tail reaches the end.
-/// Deterministic per start (greedy words/ws cannot backtrack usefully);
-/// candidate starts advance one byte at a time like the JS engine.
+/// Deterministic per start (greedy words/ws cannot backtrack usefully); a
+/// suffix of a word fails wherever the whole word does, so starts go by word.
 fn first_typed(part: &[u8]) -> Option<(Range, Range)> {
     let n = part.len();
     let mut p = 0usize;
@@ -1043,7 +1116,7 @@ fn first_typed(part: &[u8]) -> Option<(Range, Range)> {
         let te = word_end(part, p);
         let w = skip_jsws(part, te);
         if w == te {
-            p += 1;
+            p = te;
             continue;
         }
         let mut q = w;
@@ -1058,7 +1131,7 @@ fn first_typed(part: &[u8]) -> Option<(Range, Range)> {
                 return Some(((p, te), (q, ne)));
             }
         }
-        p += 1;
+        p = te;
     }
     None
 }
@@ -1187,7 +1260,9 @@ pub fn scan_file(raw: &str, structs: &[StructExtent]) -> FileFacts {
         dispatch_fields: Vec::new(),
         array_dispatch_names: Vec::new(),
         includes: Vec::new(),
+        struct_bodies_cut: false,
     };
+    let mut bodies = StructBodies::new(s);
 
     // Typedefs (gated like the JS sweep — purely a fast path, the scans find
     // nothing without the substring anyway).
@@ -1199,6 +1274,11 @@ pub fn scan_file(raw: &str, structs: &[StructExtent]) -> FileFacts {
     // Struct-node field declarations.
     if !structs.is_empty() {
         let lines = line_starts(s);
+        // The first `{` at or after `from`: structs sharing a line share it.
+        let mut from = 0;
+        let mut open: Option<usize> = None;
+        // The body parsed last: its `{`, and the entry of `facts.structs` that has its fields.
+        let mut parsed: Option<(usize, usize)> = None;
         for st in structs {
             let mut sf = StructFields { id: st.id.clone(), parsed: false, fields: Vec::new() };
             // sliceLinesPre: falsy startLine → '' (never parses). end_line
@@ -1211,11 +1291,23 @@ pub fn scan_file(raw: &str, structs: &[StructExtent]) -> FileFacts {
                     let body_start = lines[a];
                     // End of line (b-1): next line start minus the `\n`, or EOF.
                     let body_end = if b < lines.len() { lines[b] - 1 } else { s.len() };
-                    let body = &s[body_start..body_end.max(body_start)];
-                    if let Some(open) = body.iter().position(|&c| c == b'{') {
-                        if let Some(close) = match_brace(body, open) {
-                            sf.parsed = true;
-                            sf.fields = parse_struct_fields_raw(&body[open + 1..close]);
+                    if body_start < from || open.is_none_or(|o| o < body_start) {
+                        from = body_start;
+                        open = Some(s[from..].iter().position(|&c| c == b'{').map_or(s.len(), |n| from + n));
+                    }
+                    if let Some(o) = open.filter(|&o| o < body_end) {
+                        if let Some(close) = bodies.close_of(o).filter(|&close| close < body_end) {
+                            if let Some((_, at)) = parsed.filter(|&(p, _)| p == o) {
+                                let fields = &facts.structs[at].fields;
+                                if bodies.again(fields.len()) {
+                                    sf.parsed = true;
+                                    sf.fields = fields.clone();
+                                }
+                            } else if let Some(body) = bodies.read(o, close) {
+                                sf.parsed = true;
+                                sf.fields = parse_struct_fields_raw(body);
+                                parsed = Some((o, facts.structs.len()));
+                            }
                         }
                     }
                 }
@@ -1226,7 +1318,7 @@ pub fn scan_file(raw: &str, structs: &[StructExtent]) -> FileFacts {
 
     // Registration filters.
     if contains_bytes(s, b"{") {
-        let inline = scan_inline_structs(s);
+        let inline = scan_inline_structs(s, &mut bodies);
         facts.inline_ptr = inline.ptr;
         facts.inline_types = dedup_in_order(inline.types);
         facts.inline_tags = dedup_in_order(inline.tags);
@@ -1253,6 +1345,8 @@ pub fn scan_file(raw: &str, structs: &[StructExtent]) -> FileFacts {
     facts.dispatch_fields = dedup_in_order(std::mem::take(&mut facts.dispatch_fields));
     scan_array_dispatch(s, &mut facts.array_dispatch_names);
     facts.array_dispatch_names = dedup_in_order(std::mem::take(&mut facts.array_dispatch_names));
+
+    facts.struct_bodies_cut = bodies.cut;
 
     // Includes come from the RAW text (string contents survive there).
     if contains_bytes(raw_b, b"include") {
@@ -1298,6 +1392,69 @@ mod tests {
         assert!(f.dispatch_fields.contains(&"proc".to_string()));
         assert!(f.array_dispatch_names.contains(&"tbl".to_string()));
         assert!(f.array_dispatch_names.contains(&"ops".to_string()));
+    }
+
+    #[test]
+    fn a_failed_chain_still_reads_its_subscripts() {
+        // `a[…].c` is no call, the one in its subscript is; so is the chain after.
+        let f = facts("void g(void){ a[b->f(1)].c = d; p.q[x.g(2)].r; s.t.h(3); }");
+        assert_eq!(f.dispatch_fields, vec!["f", "g", "h"]);
+    }
+
+    #[test]
+    fn typedef_scans_resume_at_the_statement_end() {
+        let f = facts("typedef int typedef void (*cb)(int); typedef a { typedef int fnt(int);");
+        assert_eq!(f.fn_ptr_typedefs, vec!["cb"]);
+        assert_eq!(f.fn_type_typedefs, vec!["fnt"]);
+    }
+
+    #[test]
+    fn crafted_text_costs_its_length() {
+        // Each of these was read to its end again from every start: minutes
+        // for a megabyte of source, milliseconds in one pass.
+        const N: usize = 200_000;
+        let shapes = [
+            ("one long word", "a".repeat(N)),
+            ("a dotted chain", "a.".repeat(N / 2)),
+            ("an arrow chain", "a->".repeat(N / 3)),
+            ("assignments of a long word", format!("x = {};", "a".repeat(N))),
+            ("typedefs with no end", "typedef ".repeat(N / 8)),
+            ("open brackets", format!("{{={}", ";a b[".repeat(N / 5))),
+            ("open structs", "struct a{".repeat(N / 9)),
+            ("structs and no union", "struct a;".repeat(N / 9)),
+            ("a long field name", format!("struct a{{{};}}v;", "a".repeat(N))),
+        ];
+        for (name, src) in shapes {
+            let t0 = std::time::Instant::now();
+            facts(&src);
+            let took = t0.elapsed();
+            assert!(took.as_secs() < 5, "{name}: {took:?}");
+        }
+    }
+
+    #[test]
+    fn struct_bodies_past_the_budget_are_cut_and_said_so() {
+        let nested = |depth: usize| format!("{}int x;{}", "struct a{".repeat(depth), "}v;".repeat(depth));
+        let ok = facts(&nested(100));
+        assert!(!ok.struct_bodies_cut);
+        assert_eq!(ok.inline_types, vec!["int"]);
+        let cut = facts(&nested(20_000));
+        assert!(cut.struct_bodies_cut);
+        assert_eq!(cut.inline_tags, vec!["a"]);
+    }
+
+    #[test]
+    fn structs_on_one_line_share_its_body_and_its_cost() {
+        // A generated register header: 20 lines of 40 KB, each one struct of 40.
+        let inner = format!("struct p{{{}}}v;", "int r;".repeat(170));
+        let line = format!("struct q{{{}}}w;\n", inner.repeat(40));
+        let structs: Vec<StructExtent> = (0..20 * 41)
+            .map(|i| StructExtent { id: i.to_string(), start_line: i / 41 + 1, end_line: i / 41 + 1 })
+            .collect();
+        let f = scan_file(&line.repeat(20), &structs);
+        assert!(!f.struct_bodies_cut);
+        assert!(f.structs.iter().all(|s| s.parsed && s.fields.len() == f.structs[0].fields.len()));
+        assert!(!f.structs[0].fields.is_empty());
     }
 
     #[test]

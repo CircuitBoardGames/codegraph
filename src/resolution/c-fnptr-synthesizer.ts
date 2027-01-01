@@ -90,6 +90,7 @@ import { LRUCache } from './lru-cache';
 import { stripCommentsForRegex } from './strip-comments';
 import { getKernel } from '../extraction/kernel/loader';
 import type { CfnptrFactsOut, CfnptrFileIn } from '../extraction/kernel/loader';
+import { logWarn } from '../errors';
 
 const C_CPP_EXT = /\.(c|h|cc|cpp|cxx|hpp|hh|hxx|cppm|ipp|inl|tcc)$/i;
 const FN_KINDS = new Set(['function', 'method']);
@@ -140,6 +141,59 @@ function matchBrace(src: string, open: number): number {
   return -1;
 }
 
+/**
+ * How much struct-body text one file's scan may read, in UTF-16 units: 4 times
+ * the largest file the index takes. A struct nested in another is read once for
+ * itself and once for each struct around it, so a file nesting them thousands
+ * deep costs its length squared. Structs that share a start line share the first
+ * body on it: it is parsed once, and each further one costs 4 units a field,
+ * about the least text a field takes. Past this the file's other struct bodies are
+ * left unread, and a warning names the file. Mirrored in the kernel (cfnptr.rs
+ * `STRUCT_BODY_BUDGET`) — keep in exact sync.
+ */
+const STRUCT_BODY_BUDGET = 16 * 1024 * 1024;
+
+/** The struct bodies of one file's text. Mirrored in the kernel (cfnptr.rs). */
+class StructBodies {
+  /** The file ran past STRUCT_BODY_BUDGET. */
+  cut = false;
+  private spent = 0;
+  /** The `}` of each `{`, by position; 0 = unbalanced. */
+  private closes: Int32Array | null = null;
+
+  constructor(private readonly text: string) {}
+
+  /** `matchBrace` over the whole text. All braces are paired in one pass, so a
+   *  run of unbalanced or nested ones is not read again for each. */
+  closeOf(open: number): number {
+    if (!this.closes) {
+      this.closes = new Int32Array(this.text.length);
+      const opens: number[] = [];
+      for (let i = 0; i < this.text.length; i++) {
+        const c = this.text.charCodeAt(i);
+        if (c === 123 /* '{' */) opens.push(i);
+        else if (c === 125 /* '}' */ && opens.length) this.closes[opens.pop()!] = i;
+      }
+    }
+    return this.closes[open] || -1;
+  }
+
+  /** The text between the braces, or null once the file is over the budget. */
+  read(open: number, close: number): string | null {
+    if (this.cut) return null;
+    this.spent += close - open - 1;
+    this.cut = this.spent > STRUCT_BODY_BUDGET;
+    return this.cut ? null : this.text.slice(open + 1, close);
+  }
+
+  /** Whether a body read before, of `fields` fields, may be used once more. */
+  again(fields: number): boolean {
+    this.spent += 4 * fields;
+    this.cut = this.cut || this.spent > STRUCT_BODY_BUDGET;
+    return !this.cut;
+  }
+}
+
 /** Split `body` on `sep` at brace/paren/bracket depth 0 (commas inside `{…}` / `(…)` stay together). */
 function splitTopLevel(body: string, sep: string): string[] {
   const out: string[] = [];
@@ -188,12 +242,26 @@ function parseFunctionMacros(stripped: string): Map<string, MacroDef> {
   const out = new Map<string, MacroDef>();
   if (!stripped.includes('#define') && !stripped.includes('# define')) return out;
   const joined = stripped.replace(/\\\r?\n/g, ' ');
-  const RE = /^[ \t]*#[ \t]*define[ \t]+(\w+)\(([^)]*)\)\s+(.+)$/gm;
+  // `#define NAME(params) expansion`, read in two steps: a `)` far below is looked for, and
+  // what follows it read, once, not again for each `#define a(` above it that has none.
+  const HEAD = /^[ \t]*#[ \t]*define[ \t]+(\w+)\(/gm;
+  const TAIL = /\)\s+(.+)$/my;
+  let close = -1;
+  let tail: RegExpExecArray | null = null;
   let m: RegExpExecArray | null;
-  while ((m = RE.exec(joined))) {
-    const params = m[2]!.split(',').map((p) => p.trim()).filter(Boolean);
+  while ((m = HEAD.exec(joined))) {
+    const open = HEAD.lastIndex;
+    if (close < open) {
+      close = joined.indexOf(')', open);
+      if (close < 0) break;
+      TAIL.lastIndex = close;
+      tail = TAIL.exec(joined);
+    }
+    if (!tail) continue;
+    HEAD.lastIndex = TAIL.lastIndex;
+    const params = joined.slice(open, close).split(',').map((p) => p.trim()).filter(Boolean);
     if (params.some((p) => p === '...' || p.endsWith('...'))) continue; // variadic — skip
-    out.set(m[1]!, { params, expansion: m[3]!.trim() });
+    out.set(m[1]!, { params, expansion: tail[1]!.trim() });
   }
   return out;
 }
@@ -343,17 +411,47 @@ function expandMacroCalls(text: string, env: Map<string, MacroDef>): string {
  *  calling-convention / attribute macro may precede the `*`
  *  (`(ZEND_FASTCALL *name)`), so allow leading word tokens. */
 const FNPTR_DECL_RE = /\(\s*(?:\w+\s+)*\*\s*(\w+)\s*\)\s*\(/;
-/** `typedef RET (*NAME)(…)` — a function-pointer typedef (CC/attr macro before
- *  the `*` allowed, as in php's `typedef void (ZEND_FASTCALL *fn_t)(…)`). */
-const FNPTR_TYPEDEF_RE = /\btypedef\b[^;{}]*?\(\s*(?:\w+\s+)*\*\s*(\w+)\s*\)\s*\(/g;
-/** A whole brace-free `typedef … ;` statement — capture the guts to spot the
- *  function-TYPE form `typedef RET NAME(params)` (no `(*name)` pointer form). */
-const FNTYPE_TYPEDEF_STMT_RE = /\btypedef\b([^;{}]*);/g;
+/** The type and name of a struct field's first declarator. The `*`s and what
+ *  follows them are one group so that no space has two readings. */
+const FIRST_TYPED_RE = /(?<!\w)(\w+)\s+(?:\*+\s*)?(\w+)\s*$/;
+const TYPEDEF_RE = /\btypedef\b/g;
+const STMT_END_RE = /[;{}]/g;
 /** Return-type keywords that must never be mistaken for the typedef's name. */
 const C_TYPE_KEYWORDS = new Set([
   'void', 'int', 'char', 'short', 'long', 'unsigned', 'signed', 'float', 'double',
   'const', 'struct', 'union', 'enum', 'static', 'volatile', 'register', 'inline',
 ]);
+/**
+ * The names a file's typedefs declare:
+ *   • `ptr` — `typedef RET (*NAME)(…)`, a function-pointer typedef (CC/attr macro
+ *     before the `*` allowed, as in php's `typedef void (ZEND_FASTCALL *fn_t)(…)`);
+ *   • `type` — `typedef RET NAME(params);`, a whole brace-free statement with no
+ *     `(*name)` pointer form.
+ * Each statement is read once: where its first `typedef` finds neither form, no
+ * later one in it can.
+ */
+export function typedefNames(s: string): { ptr: string[]; type: string[] } {
+  const ptr: string[] = [];
+  const type: string[] = [];
+  let end = 0; // of the statement being read
+  TYPEDEF_RE.lastIndex = 0;
+  while (TYPEDEF_RE.test(s)) {
+    const start = TYPEDEF_RE.lastIndex;
+    if (start > end) {
+      STMT_END_RE.lastIndex = start;
+      end = STMT_END_RE.exec(s)?.index ?? s.length;
+      const guts = s.slice(start, end);
+      if (s[end] === ';' && !guts.includes('(*') && !guts.includes('( *')) {
+        const fm = guts.match(/\b(\w+)\s*\(/); // last identifier before the param list
+        if (fm && !C_TYPE_KEYWORDS.has(fm[1]!)) type.push(fm[1]!);
+      }
+    }
+    const pm = s.slice(start, end).match(FNPTR_DECL_RE);
+    if (pm) ptr.push(pm[1]!);
+    TYPEDEF_RE.lastIndex = pm ? start + pm.index! + pm[0].length : end;
+  }
+  return { ptr, type };
+}
 /** `#include "local/header"` — captured from RAW source (string contents survive). */
 const INCLUDE_RE = /#[ \t]*include[ \t]+"([^"\n]+)"/g;
 /** Included files worth scanning for registration tables (e.g. a generated `.def`). */
@@ -374,9 +472,10 @@ const OBJ_ALIAS_RE = /^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+(?:(?:struct|union)[ 
 
 /** `(?:struct )?TYPE name[opt] = {` initializers, where TYPE is a struct that
  *  has ≥1 fn-pointer field. Handles both single (`= {…}`) and array
- *  (`[] = { {…}, {…} }`) forms. Macro calls inside an element are expanded first. */
-const INIT_RE =
-  /(?:^|[;{}])\s*(?:(?:static|const|extern|register|volatile)\s+)*(?:(?:struct|union)\s+)?(\w+)\s+(\w+)\s*(\[[^\]]*\])?\s*=\s*\{/g;
+ *  (`[] = { {…}, {…} }`) forms. Macro calls inside an element are expanded first.
+ *  Matches up to the `[` or `=`; `execInit` reads on to the `{`. */
+export const INIT_RE =
+  /(?:^|[;{}])\s*(?:(?:static|const|extern|register|volatile)\s+)*(?:(?:struct|union)\s+)?(\w+)\s+(\w+)\s*(?=[[=])/g;
 /** `struct TAG { … } var[opt] [= {…}]` — the struct is defined INLINE with the
  *  table (vim's `cmdname`/`nv_cmd`); its layout never became a node, so parse it
  *  here and register it before reading the entries. No leading anchor: a
@@ -388,21 +487,71 @@ const INLINE_STRUCT_RE = /\b(?:struct|union)\s+(\w+)\s*\{/g;
  *  pointers (no struct wrapper). The optional `*` covers a function-TYPE
  *  typedef element (`opcode_t *opcodes[]`); a function-pointer typedef element
  *  (`zend_rc_dtor_func_t t[]`) needs none. The typedef-set membership gate
- *  is what separates this from a plain data/struct array. */
-const ARRAY_TABLE_RE =
-  /(?:^|[;{}])\s*(?:(?:static|const|extern|register|volatile)\s+)*(\w+)\s+(\*\s*)?(\w+)\s*\[[^\]]*\]\s*=\s*\{/g;
+ *  is what separates this from a plain data/struct array. Matches up to the `[`,
+ *  like `INIT_RE`. */
+export const ARRAY_TABLE_RE =
+  /(?:^|[;{}])\s*(?:(?:static|const|extern|register|volatile)\s+)*(\w+)\s+(\*\s*)?(\w+)\s*(?=\[)/g;
+const EQ_BRACE_RE = /\s*=\s*\{/y;
+/**
+ * Where the `{` is when `[…] = {` or `= {` starts at a position of `s`, else -1.
+ * The subscript runs to the first `]`, across lines and other declarations, so
+ * every `[` before one `]` (or before none) shares its answer, kept for the
+ * next. Mirrored in the kernel (cfnptr.rs `InitTail`).
+ */
+export function initOpener(s: string): (at: number) => number {
+  let from = 0;
+  let close = 0; // the first `]` after `from`, or the text's length
+  let open = -1;
+  const eqBrace = (i: number): number => {
+    EQ_BRACE_RE.lastIndex = i;
+    return EQ_BRACE_RE.test(s) ? EQ_BRACE_RE.lastIndex - 1 : -1;
+  };
+  return (at) => {
+    if (s[at] !== '[') return eqBrace(at);
+    if (at < from || at >= close) {
+      from = at;
+      close = s.indexOf(']', at);
+      open = close < 0 ? -1 : eqBrace(close + 1);
+      if (close < 0) close = s.length;
+    }
+    return open;
+  };
+}
+/** `re.exec(s)` for INIT_RE / ARRAY_TABLE_RE through the `= {`: the match, the
+ *  position of its `{`, and whether it has a subscript. */
+export function execInit(
+  re: RegExp,
+  s: string,
+  openerAt: (at: number) => number
+): { m: RegExpExecArray; open: number; isArray: boolean } | null {
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s))) {
+    const at = re.lastIndex;
+    const open = openerAt(at);
+    if (open < 0) continue;
+    re.lastIndex = open + 1;
+    return { m, open, isArray: s[at] === '[' };
+  }
+  return null;
+}
 /** Dispatch sites: `base->…->field(` or `base.…field(` where `field` is a known
  *  fn-pointer field. The base may be a chain (`c->cmd->proc`) or carry array
  *  subscripts (`cmdnames[i].cmd_func`). An optional `)` before the call covers
- *  the parenthesized form `(cmdnames[i].cmd_func)(&ea)` vim uses. */
-const DISPATCH_RE = /((?:\w+(?:\s*\[[^\][]*\])?\s*(?:->|\.)\s*)+)(\w+)\s*\)?\s*\(/g;
+ *  the parenthesized form `(cmdnames[i].cmd_func)(&ea)` vim uses.
+ *
+ *  The lookbehinds keep a scan of a long word or chain linear: a start inside a
+ *  word, or at a later segment of a chain, tries a subset of what the chain's
+ *  own start tried, so it can't match where that one failed. The lookahead comes
+ *  before the second, which would read a run of spaces back from each of them. */
+export const DISPATCH_RE =
+  /(?<!\w)(?=\w)(?<!\w(?:\s*\[[^\][]*\])?\s*(?:->|\.)\s*)((?:\w+(?:\s*\[[^\][]*\])?\s*(?:->|\.)\s*)+)(\w+)\s*(?:\)\s*)?\(/g;
 /** Bare-array dispatch: `tbl[i](…)` or the explicit-deref `(*tbl[i])(…)`. The
  *  subscript may itself contain a call (`tbl[GC_TYPE(p)](…)`), so the index
  *  class excludes only brackets. Precision comes from the `arrayReg` gate —
  *  this fires only when `tbl` is a known fn-pointer array. */
-const ARRAY_DISPATCH_RE = /(?:\(\s*\*\s*)?\b(\w+)\s*\[[^\][]*\]\s*\)?\s*\(/g;
+export const ARRAY_DISPATCH_RE = /(?:\(\s*\*\s*)?\b(\w+)\s*\[[^\][]*\]\s*(?:\)\s*)?\(/g;
 /** Field←field propagation sites: `a->f = b->g`. */
-const FIELD_ASSIGN_RE = /(\w+)\s*(?:->|\.)\s*(\w+)\s*=\s*(\w+)\s*(?:->|\.)\s*(\w+)/g;
+export const FIELD_ASSIGN_RE = /(?<!\w)(\w+)\s*(?:->|\.)\s*(\w+)\s*=\s*(\w+)\s*(?:->|\.)\s*(\w+)/g;
 
 /** Per-file facts the extraction sweep leaves behind for the linking stages.
  *  Everything here is a SURVIVAL FILTER (over-approximate by construction —
@@ -561,7 +710,7 @@ export async function cFnPointerDispatchEdges(
       // `struct redisCommand *cmd, *lastcmd;`. Each declarator is its own
       // positional slot and carries that type (so `client.cmd → redisCommand`).
       const parts = splitTopLevel(decl, ',');
-      const firstTyped = parts[0]!.match(/(\w+)\s+\**\s*(\w+)\s*$/);
+      const firstTyped = parts[0]!.match(FIRST_TYPED_RE);
       const sharedType = firstTyped ? firstTyped[1]! : '';
       for (let pi = 0; pi < parts.length; pi++) {
         const p = parts[pi]!.trim();
@@ -636,7 +785,7 @@ export async function cFnPointerDispatchEdges(
   //     hand-rolled byte machines replicating the JS regex semantics), and the
   //     TS side only reads files, ships batches, and interns the returned
   //     facts. Include-path resolution stays here (it needs the filesystem).
-  //   • JS: the original sweep, kept verbatim — the fallback for platforms
+  //   • JS: the same sweep on regexes — the fallback for platforms
   //     without a kernel binary, older binaries (feature detection), the
   //     CODEGRAPH_KERNEL=0 kill switch, and CODEGRAPH_KERNEL_CFNPTR=0 (this
   //     scanner's own switch).
@@ -646,6 +795,13 @@ export async function cFnPointerDispatchEdges(
       : getKernel();
   const nativeSweep =
     kernel && typeof kernel.cfnptrScanFiles === 'function' ? kernel.cfnptrScanFiles.bind(kernel) : null;
+
+  const cutFiles = new Set<string>();
+  const warnCut = (file: string): void => {
+    if (cutFiles.has(file)) return;
+    cutFiles.add(file);
+    logWarn("C function-pointer scan: very large or deeply nested structs, this file's other struct bodies are not read", { file });
+  };
 
   const mergeNativeFacts = (file: string, out: CfnptrFactsOut): void => {
     for (const t of out.fnPtrTypedefs) fnPtrTypedefs.add(intern(t));
@@ -657,6 +813,7 @@ export async function cFnPointerDispatchEdges(
         so.fields.map((f) => ({ name: f.name || null, index: f.index, ptr: f.ptr, type: f.type }))
       );
     }
+    if (out.structBodiesCut) warnCut(file);
     for (const t of out.inlineTags) inlineTags.add(intern(t));
     for (const t of out.aliasNames) aliasNames.add(intern(t));
     const includes: string[] = [];
@@ -722,31 +879,47 @@ export async function cFnPointerDispatchEdges(
 
     // Typedefs (cross-file).
     if (s.includes('typedef')) {
-      FNPTR_TYPEDEF_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = FNPTR_TYPEDEF_RE.exec(s))) fnPtrTypedefs.add(intern(m[1]!));
-      FNTYPE_TYPEDEF_STMT_RE.lastIndex = 0;
-      while ((m = FNTYPE_TYPEDEF_STMT_RE.exec(s))) {
-        const guts = m[1]!;
-        if (guts.includes('(*') || guts.includes('( *')) continue; // pointer form — handled above
-        const fm = guts.match(/\b(\w+)\s*\(/); // last identifier before the param list
-        if (fm && !C_TYPE_KEYWORDS.has(fm[1]!)) fnTypeTypedefs.add(intern(fm[1]!));
-      }
+      const names = typedefNames(s);
+      for (const t of names.ptr) fnPtrTypedefs.add(intern(t));
+      for (const t of names.type) fnTypeTypedefs.add(intern(t));
     }
 
     // Struct-node field declarations (registered later in kind-scan order).
     const tN = prof ? Date.now() : 0;
     const fileNodes = ctx.getNodesInFile(file);
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
-    let lines: string[] | null = null;
+    const bodies = new StructBodies(s);
+    let lineStarts: number[] | null = null;
+    // The first `{` at or after `from`: structs sharing a line share it.
+    let from = 0;
+    let open = -1;
+    let parsedOpen = -1;
+    let parsedFields: RawFieldDecl[] = [];
     for (const st of fileNodes) {
       if (st.kind !== 'struct' && st.kind !== 'union') continue;
-      lines ??= s.split('\n');
-      const body = sliceLinesPre(lines, st.startLine, st.endLine);
-      const open = body.indexOf('{');
-      const close = open >= 0 ? matchBrace(body, open) : -1;
-      if (open < 0 || close < 0) continue;
-      rawFieldsByNode.set(st.id, parseStructFieldsRaw(body.slice(open + 1, close)));
+      if (!lineStarts) {
+        lineStarts = [0];
+        for (let nl = s.indexOf('\n'); nl >= 0; nl = s.indexOf('\n', nl + 1)) lineStarts.push(nl + 1);
+      }
+      if (!st.startLine) continue;
+      const start = lineStarts[st.startLine - 1];
+      const endLine = st.endLine ?? st.startLine;
+      if (start === undefined || endLine < st.startLine) continue;
+      const end = endLine < lineStarts.length ? lineStarts[endLine]! - 1 : s.length;
+      if (start < from || open < start) {
+        from = start;
+        open = s.indexOf('{', start);
+        if (open < 0) open = s.length;
+      }
+      const close = open < end ? bodies.closeOf(open) : -1;
+      if (close < 0 || close >= end) continue;
+      if (parsedOpen !== open) {
+        const body = bodies.read(open, close);
+        if (body === null) continue;
+        parsedOpen = open;
+        parsedFields = parseStructFieldsRaw(body);
+      } else if (!bodies.again(parsedFields.length)) continue;
+      rawFieldsByNode.set(st.id, parsedFields);
     }
 
     // Registration filters. These are full-file, NO-SKIP scans: the original
@@ -762,26 +935,29 @@ export async function cFnPointerDispatchEdges(
       let im: RegExpExecArray | null;
       while ((im = INLINE_STRUCT_RE.exec(s))) {
         const sOpen = im.index + im[0].length - 1;
-        const sClose = matchBrace(s, sOpen);
+        const sClose = bodies.closeOf(sOpen);
         if (sClose < 0) continue;
         // After `}`, expect `var [opt] [= {…}]` to be a table candidate.
-        const vm = s.slice(sClose + 1).match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
-        if (!vm || !vm[1]) continue;
+        if (!/^\s*\w/.test(s.slice(sClose + 1))) continue;
         inlineTags.add(intern(im[1]!));
-        for (const f of parseStructFieldsRaw(s.slice(sOpen + 1, sClose))) {
+        const body = bodies.read(sOpen, sClose);
+        if (body === null) continue;
+        for (const f of parseStructFieldsRaw(body)) {
           if (!f.name) continue;
           if (f.ptr) inlinePtr = true;
           else if (f.type) inlineTypes.add(intern(f.type));
         }
       }
       if (s.includes('=')) {
+        const openerAt = initOpener(s);
         INIT_RE.lastIndex = 0;
-        let m: RegExpExecArray | null;
-        while ((m = INIT_RE.exec(s))) initTokens.add(intern(m[1]!));
+        let im: ReturnType<typeof execInit>;
+        while ((im = execInit(INIT_RE, s, openerAt))) initTokens.add(intern(im.m[1]!));
         ARRAY_TABLE_RE.lastIndex = 0;
-        while ((m = ARRAY_TABLE_RE.exec(s))) arrayElems.add(intern((m[2] ? '*' : '') + m[1]!));
+        while ((im = execInit(ARRAY_TABLE_RE, s, openerAt))) arrayElems.add(intern((im.m[2] ? '*' : '') + im.m[1]!));
       }
     }
+    if (bodies.cut) warnCut(file);
 
     // Alias-shaped object macros (registration filter support).
     if (s.includes('#define') || s.includes('# define')) {
@@ -879,7 +1055,9 @@ export async function cFnPointerDispatchEdges(
 
   // ---- function-name → node resolution (prefer a function in the same file) ----
   const resolveFn = (name: string, preferFile?: string): Node | null => {
-    const cands = ctx.getNodesByName(name).filter((n) => FN_KINDS.has(n.kind));
+    // C and C++ functions only: a same-named Python or Rust function is never
+    // what a C table registers, and must not displace the C one.
+    const cands = ctx.getNodesByName(name).filter((n) => FN_KINDS.has(n.kind) && C_CPP_EXT.test(n.filePath));
     if (cands.length === 0) return null;
     if (cands.length === 1) return cands[0]!;
     if (preferFile) {
@@ -1085,26 +1263,33 @@ export async function cFnPointerDispatchEdges(
     const s = unit.text;
     if (!s || !s.includes('{')) return;
 
+    const bodies = new StructBodies(s);
+    const openerAt = initOpener(s);
     INLINE_STRUCT_RE.lastIndex = 0;
     let im: RegExpExecArray | null;
     while ((im = INLINE_STRUCT_RE.exec(s))) {
       const tag = im[1]!;
       const sOpen = im.index + im[0].length - 1; // the struct body's `{`
-      const sClose = matchBrace(s, sOpen);
+      const sClose = bodies.closeOf(sOpen);
       if (sClose < 0) continue;
       // After `}`, expect `var [opt] [= {…}]` to be a table; else it's a plain type.
-      const after = s.slice(sClose + 1);
-      const vm = after.match(/^\s*(\w+)\s*(\[[^\]]*\])?\s*(=\s*\{)?/);
-      if (!vm || !vm[1]) continue;
-      const fields = parseStructFields(s.slice(sOpen + 1, sClose));
+      const vm = s.slice(sClose + 1).match(/^\s*(\w+)\s*/);
+      if (!vm) continue;
+      const structBody = bodies.read(sOpen, sClose);
+      if (structBody === null) {
+        warnCut(unit.file);
+        break;
+      }
+      const fields = parseStructFields(structBody);
       if (!fields.some((f) => f.isFnPtr)) continue; // only tables of fn pointers matter
       if (!structLayout.has(tag)) registerStructLayout(tag, fields);
       globalVarType.set(vm[1]!, tag);
-      if (vm[3]) {
-        const aOpen = sClose + 1 + after.indexOf('{', vm[0].length - 1);
-        const aClose = matchBrace(s, aOpen);
+      const varEnd = sClose + 1 + vm[0].length;
+      const aOpen = openerAt(varEnd);
+      if (aOpen >= 0) {
+        const aClose = bodies.closeOf(aOpen);
         if (aClose > 0) {
-          processInit(tag, s.slice(aOpen + 1, aClose), !!vm[2], unit.file, unit.env);
+          processInit(tag, s.slice(aOpen + 1, aClose), s[varEnd] === '[', unit.file, unit.env);
           INLINE_STRUCT_RE.lastIndex = aClose;
         }
       }
@@ -1112,14 +1297,13 @@ export async function cFnPointerDispatchEdges(
 
     if (!s.includes('=')) return;
     INIT_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = INIT_RE.exec(s))) {
+    let init: ReturnType<typeof execInit>;
+    while ((init = execInit(INIT_RE, s, openerAt))) {
+      const { m, open, isArray } = init; // `open` points at the `{`
       let struct = m[1]!;
       if (!structLayout.has(struct)) struct = resolveTypeName(struct, unit.objEnv);
       if (!structLayout.has(struct)) continue;
-      const isArray = !!m[3];
-      const open = m.index + m[0].length - 1; // points at the `{`
-      const close = matchBrace(s, open);
+      const close = bodies.closeOf(open);
       if (close < 0) continue;
       globalVarType.set(m[2]!, struct);
       processInit(struct, s.slice(open + 1, close), isArray, unit.file, unit.env);
@@ -1131,13 +1315,12 @@ export async function cFnPointerDispatchEdges(
     // (array of pointers to it), a fn-pointer typedef does not. A data or
     // struct array's element type is never in these sets, so it never fires.
     ARRAY_TABLE_RE.lastIndex = 0;
-    let am: RegExpExecArray | null;
-    while ((am = ARRAY_TABLE_RE.exec(s))) {
+    while ((init = execInit(ARRAY_TABLE_RE, s, openerAt))) {
+      const { m: am, open } = init;
       const elemType = am[1]!;
       const hasStar = !!am[2];
       if (!((fnTypeTypedefs.has(elemType) && hasStar) || fnPtrTypedefs.has(elemType))) continue;
-      const open = am.index + am[0].length - 1; // the `{`
-      const close = matchBrace(s, open);
+      const close = bodies.closeOf(open);
       if (close < 0) continue;
       registerArrayValue(am[3]!, s.slice(open + 1, close), unit.file, unit.env);
       ARRAY_TABLE_RE.lastIndex = close;
@@ -1207,48 +1390,48 @@ export async function cFnPointerDispatchEdges(
   if (prof) { prof.C = Date.now() - tPass; tPass = Date.now(); }
 
   // ---- receiver-type resolution within a function's source ----
-  // `(?:struct )?TYPE [*]recv` declared in the params or body → TYPE (if a known
-  //  fn-pointer-bearing struct).
-  const recvReCache = new LRUCache<string, RegExp>(4096);
-  const recvTypeIn = (fnSrc: string, recv: string): string | null => {
-    let re = recvReCache.get(recv);
-    if (!re) {
-      re = new RegExp(`(?:(?:struct|union)\\s+)?(\\w+)\\s*\\*?\\s*\\b${recv}\\b\\s*(?:[,)=;]|\\[)`, 'g');
-      recvReCache.set(recv, re);
+  // `TYPE [*]name` declared in the params or body. A body is read once, for all its
+  // names: a read for each dispatch costs dispatches times body. The scan starts at the
+  // start of a word only, and one gap has one reading: without that, a long word or a
+  // long gap costs the square of its length.
+  const DECLARED_RE = /(?<!\w)(\w+)\s*(?:\*\s*)?\b(\w+)\b\s*[,)=;[]/g;
+  type Declared = { struct: string | null; any: string | null };
+  let declaredBody = '';
+  let declared = new Map<string, Declared>();
+  const declaredIn = (fnSrc: string, name: string): Declared | undefined => {
+    const same = fnSrc === declaredBody;
+    declaredBody = fnSrc; // also when equal: one string compares with itself at once, with a copy in full
+    if (!same) {
+      declared = new Map();
+      for (const [, type, v] of fnSrc.matchAll(DECLARED_RE)) {
+        let d = declared.get(v!);
+        if (!d) declared.set(v!, (d = { struct: null, any: null }));
+        if (d.struct === null && structLayout.has(type!)) d.struct = type!;
+        if (d.any === null && !C_TYPE_KEYWORDS.has(type!)) d.any = type!;
+      }
     }
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(fnSrc))) {
-      if (structLayout.has(m[1]!)) return m[1]!;
-    }
-    return null;
+    return declared.get(name);
   };
+
+  // The first declared type that is a known fn-pointer-bearing struct.
+  const recvTypeIn = (fnSrc: string, recv: string): string | null => declaredIn(fnSrc, recv)?.struct ?? null;
 
   // Declared type of a local/param `v` — ANY type token, not just fn-pointer
   // structs (the base of a chained receiver needn't carry a fn pointer itself).
   // Falls back to a file-scope table variable (`cmdnames` in `cmdnames[i].fn()`).
-  const escapeRe = (x: string): string => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const varReCache = new LRUCache<string, RegExp>(4096);
-  const varTypeIn = (fnSrc: string, v: string): string | null => {
-    let re = varReCache.get(v);
-    if (!re) {
-      re = new RegExp(`(?:(?:struct|union)\\s+)?(\\w+)\\s*\\*?\\s*\\b${escapeRe(v)}\\b\\s*(?:[,)=;]|\\[)`, 'g');
-      varReCache.set(v, re);
-    }
-    re.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    while ((m = re.exec(fnSrc))) {
-      if (!C_TYPE_KEYWORDS.has(m[1]!)) return m[1]!;
-    }
-    return globalVarType.get(v) ?? null;
-  };
+  const varTypeIn = (fnSrc: string, v: string): string | null =>
+    declaredIn(fnSrc, v)?.any ?? globalVarType.get(v) ?? null;
+
+  // A chain without its subscripts, by segment. `(?<!\s)`: a gap is read once.
+  const chainSegments = (chain: string): string[] =>
+    chain.replace(/(?<!\s)\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/);
 
   // Resolve a member-access chain (`c->cmd`, or just `p`) to a struct type,
   // walking each segment's declared field type. `c->cmd->proc` dispatch:
   // base chain `c->cmd` → client.cmd's type `redisCommand`, the proc owner.
   // Array subscripts (`cmdnames[i]`) are stripped — an index yields one element.
   const resolveChainType = (fnSrc: string, chain: string): string | null => {
-    const segs = chain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).filter(Boolean);
+    const segs = chainSegments(chain).filter(Boolean);
     if (segs.length === 0) return null;
     let t = varTypeIn(fnSrc, segs[0]!);
     for (let i = 1; t && i < segs.length; i++) {
@@ -1268,7 +1451,9 @@ export async function cFnPointerDispatchEdges(
   // Filter: a file matters only if SOME collected pair has BOTH fields known as
   // fn-pointer fields — the loop body's own pre-gate. A skipped file's matches
   // would all `continue` there, so skipping is side-effect-free.
-  const propagations: { to: string; from: string }[] = [];
+  // One list for each run of functions with the same lines, and how many they are. The lines are read once.
+  type Pair = { to: string; from: string };
+  const propagations: { pairs: Pair[]; times: number }[] = [];
   for (const file of files) {
     await tick();
     const facts = factsByFile.get(file);
@@ -1284,10 +1469,11 @@ export async function cFnPointerDispatchEdges(
     const fnsD = ctx.getNodesInFile(file);
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
     const dLines = s.split('\n');
-    for (const fn of fnsD) {
-      if (!FN_KINDS.has(fn.kind)) continue;
-      const body = sliceLinesPre(dLines, fn.startLine, fn.endLine);
-      if (!body.includes('=')) continue;
+    const pairsByRange = new Map<string, Pair[]>();
+    const pairsIn = (startLine: number, endLine: number): Pair[] => {
+      const pairs: Pair[] = [];
+      const body = sliceLinesPre(dLines, startLine, endLine);
+      if (!body.includes('=')) return pairs;
       FIELD_ASSIGN_RE.lastIndex = 0;
       let m: RegExpExecArray | null;
       while ((m = FIELD_ASSIGN_RE.exec(body))) {
@@ -1300,23 +1486,41 @@ export async function cFnPointerDispatchEdges(
         const lt = recvTypeIn(body, lrecv!);
         const rt = recvTypeIn(body, rrecv!);
         if (lt && rt && fnPtrFieldOf(lt, lfield!) && fnPtrFieldOf(rt, rfield!)) {
-          propagations.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}` });
+          pairs.push({ to: `${lt}.${lfield}`, from: `${rt}.${rfield}` });
         }
       }
+      return pairs;
+    };
+    for (const fn of fnsD) {
+      if (!FN_KINDS.has(fn.kind)) continue;
+      const range = `${fn.startLine}:${fn.endLine}`;
+      let pairs = pairsByRange.get(range);
+      if (!pairs) pairsByRange.set(range, (pairs = pairsIn(fn.startLine, fn.endLine)));
+      if (!pairs.length) continue;
+      const last = propagations[propagations.length - 1];
+      if (last?.pairs === pairs) last.times++;
+      else propagations.push({ pairs, times: 1 });
     }
   }
   for (let pass = 0; pass < 3 && propagations.length; pass++) {
     let changed = false;
-    for (const { to, from } of propagations) {
-      const fromSet = reg.get(from);
-      if (!fromSet) continue;
-      if (!reg.has(to)) reg.set(to, new Set());
-      const toSet = reg.get(to)!;
-      for (const id of fromSet) {
-        if (!toSet.has(id)) {
-          toSet.add(id);
-          changed = true;
+    for (const { pairs, times } of propagations) {
+      // As many times as there are functions, until one more changes nothing.
+      for (let left = times, grew = true; left > 0 && grew; left--) {
+        grew = false;
+        for (const { to, from } of pairs) {
+          const fromSet = reg.get(from);
+          if (!fromSet) continue;
+          if (!reg.has(to)) reg.set(to, new Set());
+          const toSet = reg.get(to)!;
+          for (const id of fromSet) {
+            if (!toSet.has(id)) {
+              toSet.add(id);
+              grew = true;
+            }
+          }
         }
+        changed ||= grew;
       }
     }
     if (!changed) break;
@@ -1345,78 +1549,86 @@ export async function cFnPointerDispatchEdges(
     const fnsE = ctx.getNodesInFile(file);
     if (prof) { prof.nodesMs += Date.now() - tN; prof.nodesN++; }
     const eLines = s.split('\n');
-    for (const fn of fnsE) {
-    if (!FN_KINDS.has(fn.kind)) continue;
-    const body = sliceLinesPre(eLines, fn.startLine, fn.endLine);
-    DISPATCH_RE.lastIndex = 0;
-    let m: RegExpExecArray | null;
-    let added = 0;
-    // Incremental line counting: matches arrive in ascending index order, so
-    // count newlines since the previous match instead of re-splitting the
-    // whole body prefix per match (O(body) each — real time on god-files).
-    let lcIdx = 0;
-    let lcLine = fn.startLine;
-    const lineAt = (idx: number): number => {
-      for (let i = lcIdx; i < idx; i++) if (body.charCodeAt(i) === 10) lcLine++;
-      lcIdx = idx;
-      return lcLine;
-    };
-    while ((m = DISPATCH_RE.exec(body)) && added < FANOUT_CAP) {
-      const baseChain = m[1]!.replace(/\s*(?:->|\.)\s*$/, '').trim(); // receiver, minus the trailing arrow
-      const field = m[2]!;
-      const owners = fieldToStructs.get(field);
-      if (!owners || owners.size === 0) continue;
-      // 1) resolve the receiver chain's struct type precisely (handles c->cmd->proc);
-      // 2) else the last segment as a simple local/param of a fn-pointer-bearing struct;
-      // 3) else fall back to a field name that belongs to exactly one struct.
-      let struct = resolveChainType(body, baseChain);
-      if (!struct || !owners.has(struct)) {
-        const lastSeg = baseChain.replace(/\s*\[[^\]]*\]/g, '').split(/\s*(?:->|\.)\s*/).pop()!;
-        const t = recvTypeIn(body, lastSeg);
-        struct = t && owners.has(t) ? t : null;
+    // What a function dispatches on depends on its lines alone, and functions can share
+    // them: read a range once. Of the sites that reach one table, or one function, the first gives
+    // the edge, and no function takes more than FANOUT_CAP of them: one more is kept, as one can be itself.
+    type Site = { line: number; via: string; ids: Iterable<string> };
+    const sitesByRange = new Map<string, Site[]>();
+    const sitesIn = (startLine: number, endLine: number): Site[] => {
+      const body = sliceLinesPre(eLines, startLine, endLine);
+      const sites = new Map<string, Site>();
+      // Incremental line counting: matches arrive in ascending index order, so
+      // count newlines since the previous match instead of re-splitting the
+      // whole body prefix per match (O(body) each — real time on god-files).
+      let lcIdx = 0;
+      let lcLine = startLine;
+      const add = (idx: number, via: string, ids: Iterable<string>): void => {
+        if (sites.has(via)) return;
+        for (; lcIdx < idx; lcIdx++) if (body.charCodeAt(lcIdx) === 10) lcLine++;
+        sites.set(via, { line: lcLine, via, ids });
+      };
+      DISPATCH_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = DISPATCH_RE.exec(body))) {
+        const baseChain = m[1]!.replace(/(?<!\s)\s*(?:->|\.)\s*$/, '').trim(); // receiver, minus the trailing arrow
+        const field = m[2]!;
+        const owners = fieldToStructs.get(field);
+        if (!owners || owners.size === 0) continue;
+        // 1) resolve the receiver chain's struct type precisely (handles c->cmd->proc);
+        // 2) else the last segment as a simple local/param of a fn-pointer-bearing struct;
+        // 3) else fall back to a field name that belongs to exactly one struct.
+        let struct = resolveChainType(body, baseChain);
+        if (!struct || !owners.has(struct)) {
+          const lastSeg = chainSegments(baseChain).pop()!;
+          const t = recvTypeIn(body, lastSeg);
+          struct = t && owners.has(t) ? t : null;
+        }
+        if (!struct || !owners.has(struct)) struct = owners.size === 1 ? [...owners][0]! : null;
+        if (!struct) continue;
+        const targets = reg.get(`${struct}.${field}`);
+        if (targets) add(m.index, `${struct}.${field}`, targets);
       }
-      if (!struct || !owners.has(struct)) struct = owners.size === 1 ? [...owners][0]! : null;
-      if (!struct) continue;
-      const targets = reg.get(`${struct}.${field}`);
-      if (!targets) continue;
-      const line = lineAt(m.index);
-      for (const tid of targets) {
-        if (tid === fn.id) continue;
-        const key = `${fn.id}>${tid}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        edges.push({
-          source: fn.id,
-          target: tid,
-          kind: 'calls',
-          line,
-          provenance: 'heuristic',
-          metadata: {
-            synthesizedBy: 'fn-pointer-dispatch',
-            via: `${struct}.${field}`,
-            registeredAt: `${fn.filePath}:${line}`,
-          },
-        });
-        if (++added >= FANOUT_CAP) break;
-      }
-    }
 
-    // ---- bare array-of-fn-pointers dispatch (`tbl[i](…)`) ----
-    if (arrayReg.size && added < FANOUT_CAP) {
-      // Fresh scan from the body's start — rewind the line-count cursor too.
-      lcIdx = 0;
-      lcLine = fn.startLine;
-      ARRAY_DISPATCH_RE.lastIndex = 0;
-      while ((m = ARRAY_DISPATCH_RE.exec(body)) && added < FANOUT_CAP) {
-        const entries = arrayReg.get(m[1]!);
-        if (!entries) continue;
-        // Same-file table wins on a name collision (two file-local `opcodes`);
-        // a unique name resolves cross-file; otherwise ambiguous — bail.
-        const ids = entries.length === 1
-          ? entries[0]!.ids
-          : (entries.find((e) => e.file === fn.filePath)?.ids ?? null);
-        if (!ids) continue;
-        const line = lineAt(m.index);
+      // ---- bare array-of-fn-pointers dispatch (`tbl[i](…)`) ----
+      if (arrayReg.size) {
+        // Fresh scan from the body's start — rewind the line-count cursor too.
+        lcIdx = 0;
+        lcLine = startLine;
+        ARRAY_DISPATCH_RE.lastIndex = 0;
+        while ((m = ARRAY_DISPATCH_RE.exec(body))) {
+          const entries = arrayReg.get(m[1]!);
+          if (!entries) continue;
+          // Same-file table wins on a name collision (two file-local `opcodes`);
+          // a unique name resolves cross-file; otherwise ambiguous — bail.
+          const ids = entries.length === 1
+            ? entries[0]!.ids
+            : (entries.find((e) => e.file === file)?.ids ?? null);
+          if (ids) add(m.index, `${m[1]}[]`, ids);
+        }
+      }
+      const kept = new Set<string>();
+      const out: Site[] = [];
+      for (const site of sites.values()) {
+        const ids: string[] = [];
+        for (const id of site.ids) {
+          if (kept.size > FANOUT_CAP) break;
+          if (!kept.has(id)) ids.push(id);
+          kept.add(id);
+        }
+        if (ids.length) out.push({ ...site, ids });
+        if (kept.size > FANOUT_CAP) break;
+      }
+      return out;
+    };
+    for (const fn of fnsE) {
+      if (!FN_KINDS.has(fn.kind) || !fn.startLine) continue;
+      const endLine = fn.endLine ?? fn.startLine;
+      const range = `${fn.startLine}:${endLine}`;
+      let sites = sitesByRange.get(range);
+      if (!sites) sitesByRange.set(range, (sites = sitesIn(fn.startLine, endLine)));
+      let added = 0;
+      for (const { line, via, ids } of sites) {
+        if (added >= FANOUT_CAP) break;
         for (const tid of ids) {
           if (tid === fn.id) continue;
           const key = `${fn.id}>${tid}`;
@@ -1430,14 +1642,13 @@ export async function cFnPointerDispatchEdges(
             provenance: 'heuristic',
             metadata: {
               synthesizedBy: 'fn-pointer-dispatch',
-              via: `${m[1]}[]`,
+              via,
               registeredAt: `${fn.filePath}:${line}`,
             },
           });
           if (++added >= FANOUT_CAP) break;
         }
       }
-    }
     }
   }
   if (prof) {

@@ -252,6 +252,50 @@ mod tests {
         }
     }
 
+    /// Walkers that read one deep field from a shallow node: the generic walk
+    /// around them has not descended yet, so only their own guard can trip.
+    #[test]
+    fn deep_names_types_and_tables_defer_instead_of_crashing() {
+        let cases: [(&str, Extract, String); 5] = [
+            (
+                "ruby constant path",
+                |s| crate::ruby::extract("deep.rb", s),
+                format!("def f\n  {}A.foo\nend\n", "A::".repeat(DEPTH)),
+            ),
+            (
+                "ruby constructed class",
+                |s| crate::ruby::extract("deep.rb", s),
+                format!("def f\n  {}A.new.foo\nend\n", "A::".repeat(DEPTH)),
+            ),
+            (
+                "rust impl type",
+                |s| crate::rustlang::extract("deep.rs", s),
+                format!("impl Copy for {}u8 {{}}\n", "& ".repeat(DEPTH)),
+            ),
+            (
+                "lua table",
+                |s| crate::lua::extract("deep.lua", s, "lua"),
+                format!("local t = {}1{}\n", "{a=".repeat(DEPTH), "}".repeat(DEPTH)),
+            ),
+            (
+                "c++ array initializer",
+                |s| crate::ccpp::extract("deep.cpp", s, "cpp"),
+                format!(
+                    "struct T {{}};\nvoid f() {{ T x{} = {}{}; }}\n",
+                    "[1]".repeat(DEPTH),
+                    "{".repeat(DEPTH),
+                    "}".repeat(DEPTH)
+                ),
+            ),
+        ];
+        for (name, extract, src) in cases {
+            let r = on_small_stack(move || run_guarded(|| extract(&src)));
+            let err = r.err().unwrap_or_else(|| panic!("{name}: deep nesting must defer"));
+            // Not just `defer:`: a fixture that does not parse defers too.
+            assert!(err.contains("nesting too deep"), "{name}: unexpected error: {err}");
+        }
+    }
+
     #[test]
     fn normal_files_are_untouched_by_the_guard() {
         let src = "int add(int a, int b) { return a + b; }\nint main(void) { return add(1, 2); }\n";

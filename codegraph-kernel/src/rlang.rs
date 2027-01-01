@@ -67,8 +67,9 @@ struct Scope {
 pub struct Walker<'t> {
     src: &'t str,
     file_path: &'t str,
-    line_starts: Vec<usize>,
+    line_starts: util::LineStarts,
     arena: Arena,
+    node_id_allocator: ids::NodeIdAllocator,
     tables: Tables,
     stack: Vec<Scope>,
 }
@@ -80,9 +81,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
     parser
         .set_language(&grammar)
         .map_err(|e| format!("set_language(r) failed: {e}"))?;
-    let tree = parser
-        .parse(source, None)
-        .ok_or_else(|| "parser returned null tree".to_string())?;
+    let tree = crate::parse_budget::parse(&mut parser, source)?;
     if tree.root_node().has_error() {
         return Err("defer: parse tree contains errors — wasm recovery is canonical".to_string());
     }
@@ -92,6 +91,7 @@ pub fn extract(file_path: &str, source: &str) -> Result<EmitOut, String> {
         file_path,
         line_starts: util::line_starts(source),
         arena: Arena::default(),
+        node_id_allocator: ids::NodeIdAllocator::default(),
         tables: Tables::default(),
         stack: Vec::new(),
     };
@@ -180,7 +180,8 @@ impl<'t> Walker<'t> {
             return None;
         }
         let start_line = self.line_of(node);
-        let id = ids::node_id(self.file_path, kind, name, start_line);
+        let column = self.col_of(node);
+        let id = self.node_id_allocator.generate(self.file_path, kind, name, start_line, column);
 
         // buildQualifiedName (tree-sitter.ts:1447-1460): non-file stack names
         // joined `::` (namespacePrefix is always empty for R).
@@ -513,14 +514,16 @@ impl<'t> Walker<'t> {
             let arg_name_text = self.text(arg_name);
             // R6 `inherit = Parent` / S4 `contains = "Parent"` — a falsy
             // resolution (`inherit = pkg::Parent`, empty string) emits nothing.
-            if (arg_name_text == "inherit" || arg_name_text == "contains") && value.is_some() {
-                if let Some(parent) = self.literal_or_identifier(value) {
-                    if !parent.is_empty() {
-                        let parent = parent.to_string();
-                        self.push_ref_at(class_row, &parent, "extends", value.unwrap());
+            if arg_name_text == "inherit" || arg_name_text == "contains" {
+                if let Some(v) = value {
+                    if let Some(parent) = self.literal_or_identifier(value) {
+                        if !parent.is_empty() {
+                            let parent = parent.to_string();
+                            self.push_ref_at(class_row, &parent, "extends", v);
+                        }
                     }
+                    continue;
                 }
-                continue;
             }
             // Direct named function argument (ggproto methods).
             if let Some(v) = value {
